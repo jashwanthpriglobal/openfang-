@@ -1019,6 +1019,24 @@ LLM Providers (20):
   ...
 ```
 
+### Admin Commands
+
+The following commands are intended for trusted Discord users only. When RBAC is enabled, they require an `owner`-level user binding.
+
+```text
+/provider set-key <provider> <key>
+/provider remove-key <provider>
+/provider off <provider>
+/app restart
+```
+
+- `/provider set-key` saves or overwrites the provider key in `/data/secrets.env` and refreshes provider detection immediately.
+- `/provider remove-key` and `/provider off` remove the saved key and turn that provider off until a new key is stored.
+- `/app restart` requests a graceful process exit. In Docker Compose, this works when the service has a restart policy such as `restart: unless-stopped`.
+- `/app stop` and `/app start` are not available from inside the running container. Use Docker on the host for those lifecycle actions.
+
+Because Discord messages are part of channel history, delete any command message that contained a raw API key after the key is stored.
+
 ---
 
 ## Environment Variables Summary

@@ -74,6 +74,21 @@ pub trait ChannelBridgeHandle: Send + Sync {
         "Provider listing not available.".to_string()
     }
 
+    /// Save or overwrite a provider API key.
+    async fn set_provider_key(&self, _provider: &str, _key: &str) -> Result<String, String> {
+        Err("Provider key management not available.".to_string())
+    }
+
+    /// Remove a provider API key.
+    async fn delete_provider_key(&self, _provider: &str) -> Result<String, String> {
+        Err("Provider key management not available.".to_string())
+    }
+
+    /// Control the running app lifecycle.
+    async fn app_control(&self, _action: &str) -> Result<String, String> {
+        Err("App control not available.".to_string())
+    }
+
     /// Reset an agent's session (clear messages, fresh session ID).
     async fn reset_session(&self, _agent_id: AgentId) -> Result<String, String> {
         Err("Not implemented".to_string())
@@ -615,7 +630,16 @@ async fn dispatch_message(
 
     // Handle commands first (early return)
     if let ChannelContent::Command { ref name, ref args } = message.content {
-        let result = handle_command(name, args, handle, router, &message.sender).await;
+        let result = handle_command(
+            name,
+            args,
+            handle,
+            router,
+            &message.sender,
+            ct_str,
+            sender_user_id(message),
+        )
+        .await;
         send_response(adapter, &message.sender, result, thread_id, output_format).await;
         return;
     }
@@ -702,6 +726,8 @@ async fn dispatch_message(
                 | "status"
                 | "models"
                 | "providers"
+                | "provider"
+                | "app"
                 | "new"
                 | "compact"
                 | "model"
@@ -723,7 +749,16 @@ async fn dispatch_message(
                 | "peers"
                 | "a2a"
         ) {
-            let result = handle_command(cmd, &args, handle, router, &message.sender).await;
+            let result = handle_command(
+                cmd,
+                &args,
+                handle,
+                router,
+                &message.sender,
+                ct_str,
+                sender_user_id(message),
+            )
+            .await;
             send_response(adapter, &message.sender, result, thread_id, output_format).await;
             return;
         }
@@ -1413,6 +1448,8 @@ async fn handle_command(
     handle: &Arc<dyn ChannelBridgeHandle>,
     router: &Arc<AgentRouter>,
     sender: &ChannelUser,
+    channel_type: &str,
+    platform_user_id: &str,
 ) -> String {
     match name {
         "start" => {
@@ -1444,6 +1481,9 @@ async fn handle_command(
              Info:\n\
              /models - list available AI models\n\
              /providers - show configured providers\n\
+             /provider set-key <provider> <key> - save or overwrite a provider key\n\
+             /provider off <provider> - remove a provider key\n\
+             /app restart - restart the running app\n\
              /skills - list installed skills\n\
              /hands - list available and active hands\n\
              /status - show system status\n\
@@ -1608,6 +1648,62 @@ async fn handle_command(
         }
         "models" => handle.list_models_text().await,
         "providers" => handle.list_providers_text().await,
+        "provider" => {
+            if args.is_empty() {
+                return "Usage:\n  /provider set-key <provider> <key>\n  /provider remove-key <provider>\n  /provider off <provider>".to_string();
+            }
+            if let Err(denied) = handle
+                .authorize_channel_user(channel_type, platform_user_id, "modify_config")
+                .await
+            {
+                return format!("Access denied: {denied}");
+            }
+            match args[0].as_str() {
+                "set-key" | "set" => {
+                    if args.len() < 3 {
+                        return "Usage: /provider set-key <provider> <key>".to_string();
+                    }
+                    let provider = &args[1];
+                    let key = args[2..].join(" ");
+                    match handle.set_provider_key(provider, &key).await {
+                        Ok(msg) => {
+                            format!("{msg}\nDelete the Discord command message if it exposed the key.")
+                        }
+                        Err(e) => format!("Error: {e}"),
+                    }
+                }
+                "remove-key" | "delete-key" | "off" | "disable" => {
+                    if args.len() < 2 {
+                        return "Usage: /provider remove-key <provider>".to_string();
+                    }
+                    handle
+                        .delete_provider_key(&args[1])
+                        .await
+                        .unwrap_or_else(|e| format!("Error: {e}"))
+                }
+                _ => {
+                    "Usage:\n  /provider set-key <provider> <key>\n  /provider remove-key <provider>\n  /provider off <provider>".to_string()
+                }
+            }
+        }
+        "app" => {
+            if args.is_empty() {
+                return "Usage:\n  /app restart\n  /app stop\n  /app start".to_string();
+            }
+            if let Err(denied) = handle
+                .authorize_channel_user(channel_type, platform_user_id, "modify_config")
+                .await
+            {
+                return format!("Access denied: {denied}");
+            }
+            match args[0].as_str() {
+                "restart" | "stop" | "start" | "shutdown" => handle
+                    .app_control(args[0].as_str())
+                    .await
+                    .unwrap_or_else(|e| format!("Error: {e}")),
+                _ => "Usage:\n  /app restart\n  /app stop\n  /app start".to_string(),
+            }
+        }
         "skills" => handle.list_skills_text().await,
         "hands" => handle.list_hands_text().await,
 
@@ -1758,10 +1854,12 @@ mod tests {
             openfang_user: None,
         };
 
-        let result = handle_command("agents", &[], &handle, &router, &sender).await;
+        let result = handle_command("agents", &[], &handle, &router, &sender, "discord", "user1")
+            .await;
         assert!(result.contains("coder"));
 
-        let result = handle_command("help", &[], &handle, &router, &sender).await;
+        let result = handle_command("help", &[], &handle, &router, &sender, "discord", "user1")
+            .await;
         assert!(result.contains("/agents"));
     }
 
@@ -1779,8 +1877,16 @@ mod tests {
         };
 
         // Select existing agent
-        let result =
-            handle_command("agent", &["coder".to_string()], &handle, &router, &sender).await;
+        let result = handle_command(
+            "agent",
+            &["coder".to_string()],
+            &handle,
+            &router,
+            &sender,
+            "discord",
+            "user1",
+        )
+        .await;
         assert!(result.contains("Now talking to agent: coder"));
 
         // Verify router was updated

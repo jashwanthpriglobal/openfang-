@@ -2,7 +2,6 @@
 # For now, build from source using `docker compose up --build`.
 # See: https://github.com/RightNow-AI/openfang/issues/12
 
-version: "3.8"
 services:
   openfang:
     build: .
@@ -12,13 +11,16 @@ services:
     volumes:
       - openfang-data:/data
     environment:
-      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
-      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
-      - GROQ_API_KEY=${GROQ_API_KEY:-}
-      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:-}
-      - DISCORD_BOT_TOKEN=${DISCORD_BOT_TOKEN:-}
-      - SLACK_BOT_TOKEN=${SLACK_BOT_TOKEN:-}
-      - SLACK_APP_TOKEN=${SLACK_APP_TOKEN:-}
+      # Without a mounted /data/config.toml, the daemon falls back to 127.0.0.1:50051.
+      # Force the container to bind the published Docker port on first boot.
+      - OPENFANG_LISTEN=${OPENFANG_LISTEN:-0.0.0.0:4200}
+      # Optional dashboard/API auth key. Safe to inject from Docker because it is app auth,
+      # not a provider/channel credential that users may want to rotate from inside OpenFang.
+      - OPENFANG_API_KEY=${OPENFANG_API_KEY:-}
+      # Provider keys and channel tokens are intentionally NOT injected here.
+      # Store/manage them in /data/secrets.env via the dashboard or API so:
+      #   1. set/remove/overwrite works at runtime
+      #   2. changes persist across container restarts
     restart: unless-stopped
 
 volumes:

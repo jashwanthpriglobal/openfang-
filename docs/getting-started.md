@@ -68,19 +68,41 @@ docker pull ghcr.io/RightNow-AI/openfang:latest
 docker run -d \
   --name openfang \
   -p 4200:4200 \
-  -e ANTHROPIC_API_KEY=$ANTHROPIC_API_KEY \
+  -e OPENAI_API_KEY=$OPENAI_API_KEY \
   -v openfang-data:/data \
   ghcr.io/RightNow-AI/openfang:latest
 ```
+
+The container auto-generates `/data/config.toml` on first boot with Docker-safe defaults:
+
+- `api_listen = "0.0.0.0:4200"`
+- provider = `openai`
+- model = `gpt-4o-mini`
+- `api_key_env = "OPENAI_API_KEY"`
+
+If you want a different provider or model, either mount your own `/data/config.toml` or override
+`OPENFANG_DEFAULT_PROVIDER`, `OPENFANG_DEFAULT_MODEL`, and `OPENFANG_DEFAULT_API_KEY_ENV` before
+the first container start.
 
 Or use Docker Compose:
 
 ```bash
 git clone https://github.com/RightNow-AI/openfang.git
 cd openfang
-# Set your API keys in environment or .env file
-docker compose up -d
+docker compose up --build -d
 ```
+
+The bundled `docker-compose.yml` uses **app-managed secrets**:
+
+- Docker only provides runtime/container defaults like `OPENFANG_LISTEN`
+- Provider API keys and channel tokens are stored in `/data/secrets.env`
+- Set/remove/overwrite keys from the dashboard or REST API, and the changes survive container restarts
+
+This is the recommended mode if you want to manage OpenAI, Discord, Slack, or other credentials
+from inside OpenFang itself.
+
+If you prefer Docker-managed secrets instead, run `docker run` manually and pass `-e OPENAI_API_KEY=...`
+or add those env vars back to your own Compose override.
 
 ### Verify Installation
 

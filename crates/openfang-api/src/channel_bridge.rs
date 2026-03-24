@@ -56,6 +56,7 @@ use openfang_kernel::OpenFangKernel;
 use openfang_types::agent::AgentId;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::Notify;
 use tracing::{error, info, warn};
 
 use openfang_runtime::str_utils::safe_truncate_str;
@@ -64,6 +65,7 @@ use openfang_runtime::str_utils::safe_truncate_str;
 pub struct KernelBridgeAdapter {
     kernel: Arc<OpenFangKernel>,
     started_at: Instant,
+    shutdown_notify: Arc<Notify>,
 }
 
 #[async_trait]
@@ -233,6 +235,92 @@ impl ChannelBridgeHandle for KernelBridgeAdapter {
             ));
         }
         msg
+    }
+
+    async fn set_provider_key(&self, provider: &str, key: &str) -> Result<String, String> {
+        let provider = provider.trim().to_lowercase();
+        let key = key.trim();
+        if provider.is_empty() {
+            return Err("Provider name is required.".to_string());
+        }
+        if key.is_empty() {
+            return Err("API key is required.".to_string());
+        }
+
+        let env_var = provider_env_var(&self.kernel, &provider);
+        if env_var.is_empty() {
+            return Err(format!("Provider '{provider}' does not use an API key."));
+        }
+
+        self.kernel.store_credential(&env_var, key);
+
+        let secrets_path = self.kernel.config.home_dir.join("secrets.env");
+        write_secret_env_entry(&secrets_path, &env_var, key)
+            .map_err(|e| format!("Failed to update secrets.env: {e}"))?;
+
+        std::env::set_var(&env_var, key);
+        self.kernel
+            .model_catalog
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .detect_auth();
+
+        Ok(format!(
+            "Saved API key for provider '{provider}'. Existing key was overwritten if present."
+        ))
+    }
+
+    async fn delete_provider_key(&self, provider: &str) -> Result<String, String> {
+        let provider = provider.trim().to_lowercase();
+        if provider.is_empty() {
+            return Err("Provider name is required.".to_string());
+        }
+
+        let env_var = provider_env_var(&self.kernel, &provider);
+        if env_var.is_empty() {
+            return Err(format!("Provider '{provider}' does not use an API key."));
+        }
+
+        self.kernel.remove_credential(&env_var);
+
+        let secrets_path = self.kernel.config.home_dir.join("secrets.env");
+        remove_secret_env_entry(&secrets_path, &env_var)
+            .map_err(|e| format!("Failed to update secrets.env: {e}"))?;
+
+        std::env::remove_var(&env_var);
+        self.kernel
+            .model_catalog
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .detect_auth();
+
+        Ok(format!(
+            "Removed API key for provider '{provider}'. It is now turned off until a new key is saved."
+        ))
+    }
+
+    async fn app_control(&self, action: &str) -> Result<String, String> {
+        match action {
+            "restart" => {
+                let kernel = self.kernel.clone();
+                let shutdown_notify = self.shutdown_notify.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(750)).await;
+                    kernel.shutdown();
+                    shutdown_notify.notify_one();
+                });
+                Ok("Restart requested. Docker should bring the container back because the compose service uses a restart policy.".to_string())
+            }
+            "stop" | "shutdown" => Err(
+                "Stopping the Docker service from Discord is not supported from inside the container. Use `docker compose stop openfang` on the host."
+                    .to_string(),
+            ),
+            "start" => Err(
+                "Starting the Docker service from Discord is not possible once the bot is offline. Use `docker compose up -d` on the host."
+                    .to_string(),
+            ),
+            _ => Err("Unknown app action.".to_string()),
+        }
     }
 
     async fn list_skills_text(&self) -> String {
@@ -834,6 +922,7 @@ impl ChannelBridgeHandle for KernelBridgeAdapter {
             "spawn" => openfang_kernel::auth::Action::SpawnAgent,
             "kill" => openfang_kernel::auth::Action::KillAgent,
             "install_skill" => openfang_kernel::auth::Action::InstallSkill,
+            "modify_config" => openfang_kernel::auth::Action::ModifyConfig,
             _ => openfang_kernel::auth::Action::ChatWithAgent,
         };
 
@@ -982,6 +1071,55 @@ impl ChannelBridgeHandle for KernelBridgeAdapter {
     }
 }
 
+fn provider_env_var(kernel: &OpenFangKernel, provider: &str) -> String {
+    let catalog = kernel
+        .model_catalog
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    catalog
+        .get_provider(provider)
+        .map(|p| p.api_key_env.clone())
+        .unwrap_or_else(|| format!("{}_API_KEY", provider.to_uppercase().replace('-', "_")))
+}
+
+fn write_secret_env_entry(
+    path: &std::path::Path,
+    key: &str,
+    value: &str,
+) -> Result<(), std::io::Error> {
+    let mut lines: Vec<String> = if path.exists() {
+        std::fs::read_to_string(path)?
+            .lines()
+            .map(|line| line.to_string())
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    lines.retain(|line| !line.starts_with(&format!("{key}=")));
+    lines.push(format!("{key}={value}"));
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, lines.join("\n") + "\n")?;
+    Ok(())
+}
+
+fn remove_secret_env_entry(path: &std::path::Path, key: &str) -> Result<(), std::io::Error> {
+    if !path.exists() {
+        return Ok(());
+    }
+
+    let lines: Vec<String> = std::fs::read_to_string(path)?
+        .lines()
+        .filter(|line| !line.starts_with(&format!("{key}=")))
+        .map(|line| line.to_string())
+        .collect();
+    std::fs::write(path, lines.join("\n") + "\n")?;
+    Ok(())
+}
+
 /// Parse a trigger pattern string from chat into a `TriggerPattern`.
 fn parse_trigger_pattern(s: &str) -> Option<openfang_kernel::triggers::TriggerPattern> {
     use openfang_kernel::triggers::TriggerPattern;
@@ -1057,9 +1195,13 @@ fn read_token(env_var_or_token: &str, adapter_name: &str) -> Option<String> {
 ///
 /// Returns `Some(BridgeManager)` if any channels were configured and started,
 /// or `None` if no channels are configured.
-pub async fn start_channel_bridge(kernel: Arc<OpenFangKernel>) -> Option<BridgeManager> {
+pub async fn start_channel_bridge(
+    kernel: Arc<OpenFangKernel>,
+    shutdown_notify: Arc<Notify>,
+) -> Option<BridgeManager> {
     let channels = kernel.config.channels.clone();
-    let (bridge, _names) = start_channel_bridge_with_config(kernel, &channels).await;
+    let (bridge, _names) =
+        start_channel_bridge_with_config(kernel, &channels, shutdown_notify).await;
     bridge
 }
 
@@ -1069,6 +1211,7 @@ pub async fn start_channel_bridge(kernel: Arc<OpenFangKernel>) -> Option<BridgeM
 pub async fn start_channel_bridge_with_config(
     kernel: Arc<OpenFangKernel>,
     config: &openfang_types::config::ChannelsConfig,
+    shutdown_notify: Arc<Notify>,
 ) -> (Option<BridgeManager>, Vec<String>) {
     let has_any = config.telegram.is_some()
         || config.discord.is_some()
@@ -1122,6 +1265,7 @@ pub async fn start_channel_bridge_with_config(
     let handle = KernelBridgeAdapter {
         kernel: kernel.clone(),
         started_at: Instant::now(),
+        shutdown_notify: shutdown_notify.clone(),
     };
 
     // Collect all adapters to start
@@ -1727,6 +1871,7 @@ pub async fn start_channel_bridge_with_config(
     let bridge_handle: Arc<dyn ChannelBridgeHandle> = Arc::new(KernelBridgeAdapter {
         kernel: kernel.clone(),
         started_at: Instant::now(),
+        shutdown_notify,
     });
     let router = Arc::new(router);
     let mut manager = BridgeManager::new(bridge_handle, router);
@@ -1811,8 +1956,12 @@ pub async fn reload_channels_from_disk(
     *state.channels_config.write().await = fresh_config.channels.clone();
 
     // Start new bridge with fresh channel config
-    let (new_bridge, started) =
-        start_channel_bridge_with_config(state.kernel.clone(), &fresh_config.channels).await;
+    let (new_bridge, started) = start_channel_bridge_with_config(
+        state.kernel.clone(),
+        &fresh_config.channels,
+        state.shutdown_notify.clone(),
+    )
+    .await;
 
     // Store the new bridge
     *state.bridge_manager.lock().await = new_bridge;

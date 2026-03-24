@@ -38,8 +38,10 @@ pub async fn build_router(
     kernel: Arc<OpenFangKernel>,
     listen_addr: SocketAddr,
 ) -> (Router<()>, Arc<AppState>) {
+    let shutdown_notify = Arc::new(tokio::sync::Notify::new());
+
     // Start channel bridges (Telegram, etc.)
-    let bridge = channel_bridge::start_channel_bridge(kernel.clone()).await;
+    let bridge = channel_bridge::start_channel_bridge(kernel.clone(), shutdown_notify.clone()).await;
 
     let channels_config = kernel.config.channels.clone();
     let state = Arc::new(AppState {
@@ -48,7 +50,7 @@ pub async fn build_router(
         peer_registry: kernel.peer_registry.get().map(|r| Arc::new(r.clone())),
         bridge_manager: tokio::sync::Mutex::new(bridge),
         channels_config: tokio::sync::RwLock::new(channels_config),
-        shutdown_notify: Arc::new(tokio::sync::Notify::new()),
+        shutdown_notify,
         clawhub_cache: dashmap::DashMap::new(),
         provider_probe_cache: openfang_runtime::provider_health::ProbeCache::new(),
     });
